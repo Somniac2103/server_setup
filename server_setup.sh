@@ -3,12 +3,34 @@ set -euo pipefail
 
 # ============================================================
 # server_setup.sh
-# Base: Step 1 (Ubuntu runtime) + Step 2 (ordered inputs)
+#
+# Purpose
+#   Bootstrap SSH access to a remote Ubuntu server in a safe, repeatable way:
+#     1) Collect inputs (args or prompts) with validation
+#     2) Login as current admin (password SSH) and ensure a new sudo user exists
+#     3) Generate a per-host keypair locally
+#     4) Install the pubkey for the new user on the server
+#     5) (Optional) Move SSH from PORT -> NEW_PORT (Ubuntu 24.04 uses ssh.socket)
+#        - transitional listen on both ports
+#        - verify key login on NEW_PORT
+#        - then close the old port
+#     6) Generate a local convenience command (CONNECT_NAME)
+#     7) Clone a Git repo into /tmp/server-bootstrap on the server
+#
+# Notes
+#   - This is the Automation Phase baseline (not the Blue Team hardening policy).
+#   - No sshpass. Password automation uses SSH_ASKPASS.
 # ============================================================
 
+# ----------------------------
+# Logging / errors
+# ----------------------------
 ts()  { date -u +'%Y-%m-%dT%H:%M:%SZ'; }
 log() { printf '[%s] %s\n' "$(ts)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
+
+info()  { log "$*"; }
+debug() { :; } # enabled in verbose mode
 
 need_cmd() { command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"; }
 
@@ -19,6 +41,7 @@ assert_runtime_ok() {
   [[ -r /etc/os-release ]] || die "Cannot read /etc/os-release."
   grep -q '^ID=ubuntu$' /etc/os-release || die "This script is Ubuntu-only."
 
+  # local tools used
   need_cmd ssh
   need_cmd scp
   need_cmd git
@@ -26,8 +49,19 @@ assert_runtime_ok() {
   need_cmd sed
   need_cmd grep
   need_cmd mktemp
+  need_cmd ssh-keygen
+  need_cmd base64
+  need_cmd setsid
 
   log "Runtime checks passed (Ubuntu)."
+}
+
+set_run_mode() {
+  case "${RUN_MODE:-}" in
+    verbose) debug() { log "$*"; } ;;
+    silent)  debug() { :; } ;;
+    *) die "Invalid run mode." ;;
+  esac
 }
 
 usage() {
@@ -36,19 +70,20 @@ Usage:
   ./server_setup.sh [options]
 
 Inputs (args override prompts; missing/invalid args will prompt):
-  --host <ip-or-dns>            Remote server IP or hostname (FQDN required if hostname)
-  --port <1-65535>              Current SSH port (prompted; Enter for 22)
-  --root-user <name>            Current admin username (prompted; Enter for root)
+  --host <ip-or-fqdn>           Remote server IPv4 or FQDN (hostname must contain a dot)
+  --port <1-65535>              Current SSH port (default: prompt -> 22)
+  --root-user <name>            Current admin user for initial SSH (default: prompt -> root)
   --root-pass <password>        Current admin password (accepted as-is; prompt recommended)
-  --new-port <1-65535>          New SSH port (prompted; Enter to keep current)
-  --new-user <name>             New admin username
-  --new-pass <password>         New admin password (must be strong)
-  --repo <github-url>           GitHub repo to clone on remote (/tmp/...) later
-  --connect-name <name>         Local connect command name to generate later
+  --new-port <1-65535>          New SSH port (default: prompt -> keep current)
+  --new-user <name>             New admin username to create/ensure exists
+  --new-pass <password>         New admin password (min 10 chars + upper/lower/num/symbol)
+  --repo <github-url>           GitHub repo to clone into /tmp/server-bootstrap
+  --connect-name <name>         Local connect command name to generate (e.g. connect_server)
 
 Output mode:
   --verbose                     Verbose output
   --silent                      Milestones only
+  (If neither is set, you will be prompted.)
 
 Help:
   -h, --help                    Show this help
@@ -59,16 +94,14 @@ Examples:
     --repo https://github.com/user/repo.git --connect-name connect_server --silent
 
 Notes:
-  - Current root/admin password is NOT validated (it may be weak/blank).
-  - New password IS validated for strength.
-  - Hostnames must be FQDN-like (contain a dot) to avoid accepting junk like "g".
+  - The current admin password is NOT validated (could be weak/blank).
+  - This script supports Ubuntu 24.04 SSH socket activation (ssh.socket).
 EOF
 }
 
 # ----------------------------
 # Globals + arg presence flags
 # ----------------------------
-
 HOST=""
 PORT=""
 ROOT_USER=""
@@ -93,21 +126,13 @@ REPO_SET=0
 CONNECT_SET=0
 MODE_SET=0
 
-info() { log "$*"; }
-debug() { :; }
-
-set_run_mode() {
-  case "$RUN_MODE" in
-    verbose) debug() { log "$*"; } ;;
-    silent)  debug() { :; } ;;
-    *) die "Invalid run mode." ;;
-  esac
-}
+# These are set during Step 4 key generation
+KEY_PATH=""
+PUB_PATH=""
 
 # ----------------------------
-# Validators (return 0/1 only)
+# Validators (return 0/1)
 # ----------------------------
-
 is_ipv4() {
   local ip="$1" IFS=.
   [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
@@ -127,12 +152,10 @@ is_hostname() {
 
 validate_host() { is_ipv4 "$1" || is_hostname "$1"; }
 
-validate_port() {
-  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 ))
-}
+validate_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 
 validate_username() {
-  # Keep Linux-valid, including short names like "g" if you want it.
+  # Linux-valid username format
   [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]
 }
 
@@ -141,9 +164,7 @@ validate_repo() {
   [[ "$1" =~ ^git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\.git)?$ ]]
 }
 
-validate_connect_name() {
-  [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_-]{0,63}$ ]]
-}
+validate_connect_name() { [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_-]{0,63}$ ]]; }
 
 validate_new_password() {
   local p="$1"
@@ -157,9 +178,8 @@ validate_new_password() {
 }
 
 # ----------------------------
-# Prompt helpers (immediate validation + re-prompt)
+# Prompt helpers (validate immediately, re-prompt on failure)
 # ----------------------------
-
 prompt_with_validation() {
   local varname="$1"
   local label="$2"
@@ -214,7 +234,6 @@ prompt_secret_with_validation() {
 # ----------------------------
 # Args parsing (sets *_SET flags)
 # ----------------------------
-
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -237,28 +256,15 @@ parse_args() {
 
 # ----------------------------
 # Step 2: Ordered input collection
-# Order requested:
-# 1 host
-# 2 current port (enter=22)
-# 3 current root user (enter=root)
-# 4 current password (accept as-is)
-# 5 new port (enter=keep same)
-# 6 new admin user
-# 7 new password (strong)
-# 8 git repo
-# 9 command name
-# 10 silent?
 # ----------------------------
-
 collect_and_validate_inputs() {
-
   # 1) Host
   if [[ "$HOST_SET" -eq 1 ]] && ! validate_host "$HOST"; then HOST=""; fi
   [[ -n "$HOST" ]] || prompt_with_validation HOST "Server IP address:" "184.225.112.45" validate_host
 
-  # 2) Current port (always ask unless provided AND valid)
+  # 2) Current port
   if [[ "$PORT_SET" -eq 1 ]] && validate_port "$PORT"; then
-    : # keep
+    :
   else
     while true; do
       printf "Current SSH port (Enter for 22):\n"
@@ -269,9 +275,9 @@ collect_and_validate_inputs() {
     done
   fi
 
-  # 3) Current admin user (always ask unless provided AND valid)
+  # 3) Current admin user
   if [[ "$ROOT_USER_SET" -eq 1 ]] && validate_username "$ROOT_USER"; then
-    : # keep
+    :
   else
     while true; do
       printf "Remote administrative username (Enter for root):\n"
@@ -282,16 +288,16 @@ collect_and_validate_inputs() {
     done
   fi
 
-  # 4) Current password (accept as-is; if not provided via args, prompt once)
+  # 4) Current admin password (accept as-is)
   if [[ "$ROOT_PASS_SET" -ne 1 ]]; then
     printf "Current password for %s:\n" "$ROOT_USER"
     read -r -s -p "> " ROOT_PASS
     printf "\n"
   fi
 
-  # 5) New port (Enter keeps current; always ask unless provided AND valid)
+  # 5) New port
   if [[ "$NEW_PORT_SET" -eq 1 ]] && validate_port "$NEW_PORT"; then
-    : # keep
+    :
   else
     while true; do
       printf "New SSH port (Enter to keep %s):\n" "$PORT"
@@ -306,7 +312,7 @@ collect_and_validate_inputs() {
   if [[ "$NEW_USER_SET" -eq 1 ]] && ! validate_username "$NEW_USER"; then NEW_USER=""; fi
   [[ -n "$NEW_USER" ]] || prompt_with_validation NEW_USER "New administrative username:" "" validate_username
 
-  # 7) New password (strong)
+  # 7) New password
   if [[ "$NEW_PASS_SET" -eq 1 ]] && ! validate_new_password "$NEW_PASS"; then NEW_PASS=""; fi
   [[ -n "$NEW_PASS" ]] || prompt_secret_with_validation NEW_PASS "Password for $NEW_USER:" validate_new_password
 
@@ -318,7 +324,7 @@ collect_and_validate_inputs() {
   if [[ "$CONNECT_SET" -eq 1 ]] && ! validate_connect_name "$CONNECT_NAME"; then CONNECT_NAME=""; fi
   [[ -n "$CONNECT_NAME" ]] || prompt_with_validation CONNECT_NAME "Local connect command name:" "connect_server" validate_connect_name
 
-  # 10) Silent mode (only ask if not set by args)
+  # 10) Silent mode
   if [[ "$MODE_SET" -ne 1 ]]; then
     while true; do
       printf "Run in silent mode? (y/n):\n"
@@ -344,9 +350,8 @@ collect_and_validate_inputs() {
 }
 
 # ----------------------------
-# Step 3: SSH password session (no sshpass) + create sudo user + verify login
+# Step 3: Password SSH automation (no sshpass) to create sudo user + verify login
 # ----------------------------
-
 cleanup_files=()
 cleanup() {
   for f in "${cleanup_files[@]:-}"; do
@@ -356,14 +361,12 @@ cleanup() {
 trap cleanup EXIT
 
 make_askpass() {
-  # Creates a tiny helper that prints the password to stdout (used by ssh)
-  # Usage: make_askpass "password" -> echoes path
+  # Create a helper script that prints a password for SSH_ASKPASS.
   local pw="$1"
   local f
   f="$(mktemp)"
   cleanup_files+=("$f")
   chmod 700 "$f"
-  # Use printf to avoid a trailing newline surprises (ssh is fine either way)
   cat >"$f" <<EOF
 #!/usr/bin/env sh
 printf '%s' "$(printf "%s" "$pw" | sed "s/'/'\\\\''/g")"
@@ -372,14 +375,12 @@ EOF
 }
 
 ssh_pw_run() {
-  # Run a command remotely using password auth via SSH_ASKPASS (no sshpass).
+  # Run a remote command using password auth via SSH_ASKPASS.
   # Args: user host port password command
   local user="$1" host="$2" port="$3" pass="$4" cmd="$5"
   local askpass
   askpass="$(make_askpass "$pass")"
 
-  # Force SSH to request password via askpass, non-interactive.
-  # setsid detaches from tty so ssh uses SSH_ASKPASS.
   DISPLAY=dummy \
   SSH_ASKPASS="$askpass" \
   SSH_ASKPASS_REQUIRE=force \
@@ -394,7 +395,6 @@ ssh_pw_run() {
 }
 
 ssh_pw_test() {
-  # Returns 0 if password login works, non-zero if not.
   local user="$1" host="$2" port="$3" pass="$4"
   ssh_pw_run "$user" "$host" "$port" "$pass" "true" >/dev/null 2>&1
 }
@@ -404,11 +404,11 @@ b64() { printf '%s' "$1" | base64 -w0; }
 create_admin_user_remote() {
   info "Step 3.1: Testing password login as ${ROOT_USER}@${HOST}:${PORT} ..."
   if ! ssh_pw_test "$ROOT_USER" "$HOST" "$PORT" "$ROOT_PASS"; then
-    die "Cannot login with password as ${ROOT_USER}@${HOST}:${PORT}. Likely PasswordAuthentication is disabled, wrong password, wrong port, or root login blocked."
+    die "Cannot login with password as ${ROOT_USER}@${HOST}:${PORT}. Password auth disabled, wrong password/port, or root login blocked."
   fi
   info "Root/admin password login OK."
 
-  # We will avoid leaking passwords into shell quoting by passing base64 and decoding remotely.
+  # Avoid quoting issues by passing values as base64.
   local new_user_b64 new_pass_b64
   new_user_b64="$(b64 "$NEW_USER")"
   new_pass_b64="$(b64 "$NEW_PASS")"
@@ -420,23 +420,18 @@ create_admin_user_remote() {
     NEW_USER=\$(printf '%s' '$new_user_b64' | base64 -d)
     NEW_PASS=\$(printf '%s' '$new_pass_b64' | base64 -d)
 
-    # Create user if missing (with home dir)
     if ! id -u \"\$NEW_USER\" >/dev/null 2>&1; then
       useradd -m -s /bin/bash \"\$NEW_USER\"
     fi
 
-    # Set password (accepts weak/strong; your local validation enforces strong)
     printf '%s:%s\n' \"\$NEW_USER\" \"\$NEW_PASS\" | chpasswd
-
-    # Ensure sudo privileges (Ubuntu uses group 'sudo')
     usermod -aG sudo \"\$NEW_USER\"
 
-    # Ensure home ownership is correct
     if [ -d \"/home/\$NEW_USER\" ]; then
       chown -R \"\$NEW_USER:\$NEW_USER\" \"/home/\$NEW_USER\" || true
     fi
 
-    echo 'OK'
+    echo OK
   " >/dev/null
 
   info "User '$NEW_USER' created/updated and added to sudo."
@@ -445,7 +440,7 @@ create_admin_user_remote() {
 verify_new_user_login() {
   info "Step 3.3: Testing password login as ${NEW_USER}@${HOST}:${PORT} ..."
   if ! ssh_pw_test "$NEW_USER" "$HOST" "$PORT" "$NEW_PASS"; then
-    die "New user password login failed on ${NEW_USER}@${HOST}:${PORT}. Likely PasswordAuthentication is disabled for users, or account not created correctly."
+    die "New user password login failed on ${NEW_USER}@${HOST}:${PORT}. Password auth disabled or user creation failed."
   fi
   info "New user password login OK."
 }
@@ -457,26 +452,23 @@ run_step3_bootstrap() {
 }
 
 # ----------------------------
-# Step 4: Port change (optional) + per-host key + install pubkey + key login test
+# Step 4: Keys + (optional) port move + connect command + repo clone
 # ----------------------------
-
-sanitize_host_for_filename() {
-  # 82.29.190.13 -> 82_29_190_13
-  echo "$1" | sed 's/[^A-Za-z0-9]/_/g'
-}
+sanitize_host_for_filename() { echo "$1" | sed 's/[^A-Za-z0-9]/_/g'; }
 
 ensure_local_keypair() {
+  # Create a per-host keypair under ~/.ssh/server_setup_keys/
   local host_s key_dir
-
   host_s="$(sanitize_host_for_filename "$HOST")"
   key_dir="${HOME}/.ssh/server_setup_keys"
+
   mkdir -p "$key_dir"
   chmod 700 "$key_dir"
 
   KEY_PATH="${key_dir}/${CONNECT_NAME}_${host_s}_ed25519"
   PUB_PATH="${KEY_PATH}.pub"
 
-  # If key already exists → delete both private and public
+  # Deterministic: always regenerate for this host+command
   if [[ -f "$KEY_PATH" || -f "$PUB_PATH" ]]; then
     info "Existing keypair detected. Deleting old key..."
     rm -f "$KEY_PATH" "$PUB_PATH"
@@ -484,22 +476,18 @@ ensure_local_keypair() {
 
   info "Generating new ed25519 keypair: $KEY_PATH"
   ssh-keygen -t ed25519 -a 64 -f "$KEY_PATH" -N "" -C "${CONNECT_NAME}@${HOST}" >/dev/null
-
   chmod 600 "$KEY_PATH"
   chmod 644 "$PUB_PATH"
 }
 
-# password-based sudo runner as NEW_USER (because Step 3 proved it works)
 sudo_as_new_user_pw() {
+  # Run a sudo command as NEW_USER using their password (via stdin).
   local cmd="$1"
-
-  # Run sudo with password supplied via stdin (-S). Use a known prompt to avoid weird parsing.
   ssh_pw_run "$NEW_USER" "$HOST" "$PORT" "$NEW_PASS" "
     set -euo pipefail
     printf '%s\n' '$NEW_PASS' | sudo -S -p '[sudo_pw] ' bash -lc $(printf '%q' "$cmd")
   "
 }
-
 
 install_pubkey_for_new_user() {
   info "Installing public key for $NEW_USER on server..."
@@ -519,15 +507,31 @@ install_pubkey_for_new_user() {
     chmod 0600 \"\$auth\"
 
     pub=\$(printf '%s' '$pub_b64' | base64 -d)
-
-    # idempotent append
     grep -qxF \"\$pub\" \"\$auth\" || echo \"\$pub\" >> \"\$auth\"
   " >/dev/null
 
   info "Public key installed."
 }
 
+test_key_login() {
+  local port_to_test="$1"
+  info "Testing key login: ${NEW_USER}@${HOST}:${port_to_test} ..."
+  ssh -i "$KEY_PATH" \
+    -p "$port_to_test" \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=accept-new \
+    -o ConnectTimeout=10 \
+    "${NEW_USER}@${HOST}" -- "true" >/dev/null
+  info "Key login OK on port $port_to_test."
+}
+
 set_ssh_port_if_needed() {
+  # With Ubuntu 24.04 socket activation, ssh.socket controls the listen port.
+  # We migrate safely:
+  #   - Set sshd Port (defensive)
+  #   - Add both ports to ssh.socket
+  #   - Verify key login on NEW_PORT
+  #   - Remove old port from ssh.socket
   if [[ "$NEW_PORT" == "$PORT" ]]; then
     info "SSH port unchanged ($PORT). Skipping port change."
     return 0
@@ -535,7 +539,7 @@ set_ssh_port_if_needed() {
 
   info "Setting SSH port to $NEW_PORT (current $PORT)..."
 
-  # 1) Write sshd Port config (fine, but socket activation controls binding)
+  # 1) sshd port config (keeps sshd config consistent)
   sudo_as_new_user_pw "
     set -euo pipefail
     f='/etc/ssh/sshd_config.d/05-port.conf'
@@ -546,11 +550,10 @@ Port $NEW_PORT
 EOF
     install -m 0644 \"\$tmp\" \"\$f\"
     rm -f \"\$tmp\"
-
     sshd -t
   " >/dev/null
 
-  # 2) Add BOTH ports to ssh.socket via drop-in (safe transition)
+  # 2) systemd ssh.socket transition: listen on both ports
   info "Updating ssh.socket to listen on $PORT and $NEW_PORT (transition)..."
   sudo_as_new_user_pw "
     set -euo pipefail
@@ -568,11 +571,9 @@ EOF
   " >/dev/null
 
   info "Port transition applied. Testing key login on $NEW_PORT before closing $PORT..."
-
-  # 3) Verify key login works on NEW_PORT (critical safety check)
   test_key_login "$NEW_PORT"
 
-  # 4) Now remove old port from ssh.socket (close 22)
+  # 3) remove old port from ssh.socket (close it)
   info "Key login on $NEW_PORT confirmed. Removing old port $PORT from ssh.socket..."
   sudo_as_new_user_pw "
     set -euo pipefail
@@ -589,41 +590,24 @@ EOF
   info "Old port $PORT removed. ssh.socket now listens only on $NEW_PORT."
 }
 
-
-test_key_login() {
-  local port_to_test="$1"
-  info "Testing key login: ${NEW_USER}@${HOST}:${port_to_test} ..."
-  ssh -i "$KEY_PATH" \
-    -p "$port_to_test" \
-    -o BatchMode=yes \
-    -o StrictHostKeyChecking=accept-new \
-    -o ConnectTimeout=10 \
-    "${NEW_USER}@${HOST}" -- "true" >/dev/null
-
-  info "Key login OK on port $port_to_test."
-}
-
 create_connect_command() {
+  # Create ~/.local/bin/<CONNECT_NAME> that uses the generated key + final port
   info "Creating local connect command..."
 
   local bin_dir cmd_path
-
   bin_dir="${HOME}/.local/bin"
   mkdir -p "$bin_dir"
 
   cmd_path="${bin_dir}/${CONNECT_NAME}"
 
-  # Always overwrite to keep deterministic
   cat > "$cmd_path" <<EOF
 #!/usr/bin/env bash
 ssh -i "${KEY_PATH}" -p "${NEW_PORT}" "${NEW_USER}@${HOST}"
 EOF
 
   chmod +x "$cmd_path"
-
   info "Command created: ${cmd_path}"
 
-  # Inform user if ~/.local/bin is not in PATH
   if ! echo "$PATH" | grep -q "$bin_dir"; then
     info "NOTE: ${bin_dir} is not in your PATH."
     info "Add this to your shell config:"
@@ -631,18 +615,40 @@ EOF
   fi
 }
 
+clone_repo_to_temp() {
+  info "Cloning repository into /tmp/server-bootstrap on remote server..."
+  ssh -i "$KEY_PATH" \
+    -p "$NEW_PORT" \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=accept-new \
+    -o ConnectTimeout=10 \
+    "${NEW_USER}@${HOST}" -- "
+      set -euo pipefail
+      TARGET_DIR='/tmp/server-bootstrap'
+      rm -rf \"\$TARGET_DIR\"
+      git clone '$REPO_URL' \"\$TARGET_DIR\"
+      echo OK
+    " >/dev/null
+  info "Repository cloned successfully to /tmp/server-bootstrap."
+}
+
 run_step4_port_and_keys() {
   ensure_local_keypair
   install_pubkey_for_new_user
   set_ssh_port_if_needed
 
+  # Final verification on the final port
   test_key_login "$NEW_PORT"
 
   create_connect_command
+  clone_repo_to_temp
 
   info "Step 4 complete."
 }
 
+# ----------------------------
+# Main
+# ----------------------------
 main() {
   assert_runtime_ok
   parse_args "$@"
